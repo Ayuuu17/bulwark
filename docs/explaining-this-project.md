@@ -14,7 +14,7 @@ are impressed that you noticed your own scanner could be turned into an attack t
 > Bulwark is a security scanner for websites, code and mobile apps. The difference from existing
 > tools is the output: instead of a CVE number and a severity score, every finding says what's wrong,
 > why it actually matters, and gives you the fix to paste, for your specific stack. It's about 8,000
-> lines of Python and vanilla JavaScript, with 99 tests.
+> lines of Python and vanilla JavaScript, with 114 tests.
 
 Stop there. Let them ask the next question.
 
@@ -158,12 +158,37 @@ with users about the gap.
 > nodes, never with `innerHTML`. The report contains code from the site being scanned, so if I
 > interpolated it as HTML, scanning a malicious site would XSS my own dashboard.
 
+**"Tell me about a time something broke in production."** (a fifth story — use this one)
+> I deployed it to Vercel and the site just didn't work, even though Vercel said the deployment
+> succeeded. Instead of guessing, I reproduced Vercel's environment locally: I made a read-only copy
+> of the project, because that's what Vercel's filesystem is, and the app crashed instantly. It was
+> trying to create a folder for its SQLite database and secret key.
+>
+> The tempting fix was pointing that folder at `/tmp`, which Vercel does allow. I didn't, because
+> `/tmp` there is temporary and not shared between instances — users would have been randomly logged
+> out and lost their reports. Vercel also freezes a Python process the moment it sends a response,
+> so my background scans would never have finished.
+>
+> So I made three changes. The storage layer now runs on SQLite *or* Postgres, with each query written
+> once in the subset both understand. Scans finish inside the request on serverless hosts. And
+> cleanup runs from a Vercel cron job instead of a loop. I also moved rate limits into the database,
+> because an in-memory counter gives every new serverless instance a fresh allowance, which an
+> attacker could exploit. Then I proved it: the whole suite runs against a real Postgres, and I
+> simulated a cold start to check that a new instance sees the same accounts.
+>
+> One bug I'm glad I caught: Postgres's `REAL` type is 4 bytes, which would have rounded every
+> timestamp to the nearest few minutes. Session expiry and rate-limit windows would have quietly
+> broken. Timestamps use `DOUBLE PRECISION` instead.
+
+**Why this lands:** it shows you debug by reproducing, not guessing. You also turned down the quick
+fix for a stated reason, and you know a real gotcha between databases.
+
 **"What would you do differently / what's next?"**
-> SQLite and in-process background tasks were right for getting it working and wrong past about one
-> server — scans don't survive a restart, and the rate limiter is per-process so it breaks with
-> multiple workers. Postgres and a Redis-backed job queue are the next step. After that, connecting a
-> GitHub repo so there's no upload at all, and re-scanning on every pull request, which is where a
-> tool like this actually belongs.
+> Scans still run in the web process. On a normal server they run in the background; on Vercel they
+> finish inside the request, which caps them at 60 seconds. A proper job queue would remove that
+> limit and let long AI reviews run anywhere. After that, connecting a GitHub repo so there's no
+> upload at all, and re-scanning on every pull request, which is where a tool like this actually
+> belongs.
 
 **"Did you think about the legal side?"**
 > Yes, and that shaped the product. You can't scan a website you don't own — that's potentially a
@@ -201,15 +226,16 @@ people.
 
 Pick one, adjust the emphasis to the role:
 
-> **Bulwark — security scanner for websites, code and mobile apps** (Python, FastAPI, SQLite)
+> **Bulwark — security scanner for websites, code and mobile apps** (Python, FastAPI, Postgres)
 > Built a full-stack scanner producing plain-language findings with platform-specific remediation.
 > Implemented SSRF defenses with per-redirect address validation, AST-based Python analysis, a
 > from-scratch Android binary XML decoder, and in-memory archive handling hardened against zip bombs
-> and path traversal. 31 detection rules across 20 languages; 99 tests.
+> and path traversal. Runs serverless on Vercel with Postgres, or in Docker; 31 detection rules across 20
+> languages; 114 tests run against both SQLite and Postgres.
 
 Shorter:
 
-> **Bulwark** — Full-stack security scanner (Python/FastAPI, ~8k LOC, 99 tests). Scans websites,
+> **Bulwark** — Full-stack security scanner (Python/FastAPI/Postgres, ~8.8k LOC, 114 tests). Scans websites,
 > source code, mobile apps and lockfiles; every finding ships with a copy-paste fix. Hardened against
 > SSRF, zip bombs and untrusted LLM output.
 

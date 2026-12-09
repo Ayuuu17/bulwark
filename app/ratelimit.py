@@ -1,22 +1,22 @@
-import time
-from collections import defaultdict, deque
+import hashlib
+
+from . import db
 
 
-class SlidingWindow:
-    """In-memory limiter: at most `limit` hits per key within `seconds`."""
+class RateLimit:
+    """At most `limit` hits per key within `seconds`, counted in the database.
 
-    def __init__(self, limit: int, seconds: int):
+    A shared count matters on serverless hosts: an in-memory counter would give every new instance
+    a fresh allowance, so an attacker could simply spread requests across instances. Keys (client IP
+    addresses) are hashed before they're stored, since only equality is needed.
+    """
+
+    def __init__(self, name: str, limit: int, seconds: int):
+        self.name = name
         self.limit = limit
         self.seconds = seconds
-        self._hits: dict[str, deque] = defaultdict(deque)
 
     def hit(self, key: str) -> bool:
         """Record a hit. Returns False if the key is over its limit."""
-        window = self._hits[key]
-        now = time.time()
-        while window and now - window[0] > self.seconds:
-            window.popleft()
-        if len(window) >= self.limit:
-            return False
-        window.append(now)
-        return True
+        digest = hashlib.sha256(key.encode()).hexdigest()[:32]
+        return db.rate_limit_hit(f"{self.name}:{digest}", self.limit, self.seconds)

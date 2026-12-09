@@ -14,8 +14,8 @@ to paste where.
 
 | | |
 |---|---|
-| **Stack** | Python 3.12 · FastAPI · SQLite · vanilla JS (no framework, no build step) |
-| **Size** | ~8,300 lines · 99 tests |
+| **Stack** | Python 3.12 · FastAPI · SQLite or Postgres · vanilla JS (no framework, no build step) |
+| **Size** | ~8,800 lines · 114 tests, run against both SQLite and Postgres |
 | **Detection** | 31 code rules · 15 secret patterns · 17 lockfile formats · 20 languages |
 | **Data sources** | [OSV.dev](https://osv.dev) vulnerability database · Apple iTunes Lookup API · public DNS |
 
@@ -71,7 +71,7 @@ flowchart LR
     AI --> R
     W --> R
     S --> R
-    R --> DB[(SQLite)]
+    R --> DB[(SQLite or Postgres)]
     R --> U
 ```
 
@@ -131,6 +131,33 @@ cp .env.example .env    # fill it in first
 docker compose up -d --build
 ```
 
+### Deploy to Vercel
+
+Bulwark runs on Vercel's serverless platform, which needed three changes from a normal server:
+
+| On a normal server | On Vercel | Why |
+|---|---|---|
+| SQLite file on disk | **Postgres** (`DATABASE_URL`) | Vercel's filesystem is read-only, and each instance gets its own throwaway `/tmp` |
+| Scans run in the background | Scans finish **inside the request** | Python on Vercel is frozen as soon as a response is sent |
+| Cleanup loop in the process | **Daily Vercel Cron** job + every cold start | A sleeping loop in a frozen process never wakes |
+
+The app detects Vercel on its own. To set it up:
+
+1. **Add a database.** In your Vercel project, open **Storage** and connect **Neon** (free plan). It adds
+   `DATABASE_URL` for you.
+2. **Add two secrets** in **Settings → Environment Variables**. Generate each with
+   `python3 -c "import secrets; print(secrets.token_hex(32))"`:
+   - `SECRET_KEY` — signs domain-verification tokens. Set it once and never change it.
+   - `CRON_SECRET` — lets Vercel's daily cleanup job authenticate.
+3. **Redeploy.** Environment variables only apply to new deployments.
+
+If anything required is missing, the site shows a page naming exactly what to set, instead of crashing.
+Visit `/healthz` to confirm: it should report `"database": "postgres"`.
+
+Limits that come with the platform: uploads are capped at **4 MB** (Vercel refuses larger request bodies),
+and each scan must finish within **60 seconds**, so on Vercel AI review reads fewer files with a shorter
+timeout. For large uploads or long AI reviews, run the Docker image instead.
+
 Try it on deliberately vulnerable demo targets built for the test suite:
 
 ```bash
@@ -141,7 +168,7 @@ PORT=8765 ./run.sh --dev                                # --dev allows scanning 
 
 The demo project scores **F with 35 findings**, including real CVEs pulled live from OSV.dev.
 
-Tests: `.venv/bin/python -m pytest -q` — 99 tests, no API keys needed. They run on every push via
+Tests: `.venv/bin/python -m pytest -q` — 114 tests, no API keys needed. They run on every push via
 [GitHub Actions](.github/workflows/tests.yml), which also starts the app and checks its health endpoint.
 
 **Deploying for real?** Work through [LAUNCH.md](LAUNCH.md) — legal setup, required settings, and what
@@ -158,7 +185,7 @@ app/
   engine.py        website scan orchestration
   store.py         App Store / Google Play scanning + App Links checks
   deps.py          17 lockfile parsers -> OSV.dev lookups
-  auth.py db.py    accounts, sessions, SQLite storage
+  auth.py db.py    accounts, sessions; one storage layer over SQLite and Postgres
   legal.py         Terms, Privacy, Acceptable Use, Security pages
   checks/          website checks: TLS, headers, cookies, content, DNS
   code/
@@ -169,7 +196,7 @@ app/
     mobile.py      Android/iOS/Firebase/Docker configuration checks
     ai_review.py   provider-agnostic AI review with output validation
 static/            the whole frontend: one HTML, one CSS, one JS file
-tests/             99 tests, plus generators for vulnerable demo targets
+tests/             114 tests, plus generators for vulnerable demo targets
 ```
 
 ## Four kinds of scan
@@ -301,6 +328,7 @@ How it's protected:
 - State-changing API calls from other websites are rejected (Sec-Fetch-Site / Origin check), on top of
   SameSite cookies.
 - Rate limits: 20 log-in attempts per 15 min and 5 sign-ups per hour per IP, plus `SCANS_PER_HOUR` per account.
+  They're counted in the database, so every server instance shares one count, and IPs are stored only as hashes.
 
 - **Password reset** by email, with one-time links that expire in an hour and sign out every other session.
   Requests answer identically whether or not the email exists, so the endpoint can't be used to discover
@@ -370,6 +398,5 @@ See [LAUNCH.md](LAUNCH.md) for the full checklist. The essentials:
 - GitHub/GitLab integration: connect a repo (OAuth proves access) and re-scan on every push / pull request.
 - Scheduled re-scans with email alerts when the grade drops or a certificate is about to expire.
 - Stripe billing (free single scan, paid monitoring, AI review on paid plans).
-- A job queue (Redis + RQ/Celery) instead of in-process tasks, so scans survive restarts and scale.
-- PostgreSQL instead of SQLite once you run more than one server.
+- A job queue (Redis + RQ/Celery) instead of in-process tasks, so long scans survive restarts and scale.
 - Pin the resolved IP for the whole request to close the DNS-rebinding gap in the SSRF guard.

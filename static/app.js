@@ -52,9 +52,20 @@ function show(section) {
 }
 
 function showError(message) {
+  clearInterval(progressTimer);
   show("start");
   $("form-error").textContent = message;
   $("form-error").hidden = false;
+}
+
+// Show the scanning screen the moment a scan is requested. On serverless hosts the server only
+// replies once the whole scan is done, so without this the button would look dead for seconds.
+function showScanning(kind, label) {
+  $("progress-title").textContent = label ? `Scanning ${label}…` : "Scanning…";
+  $("progress-sub").textContent = "This usually takes 5–20 seconds. Please keep this page open.";
+  $("progress-steps").dataset.kind = "";
+  show("progress");
+  startProgressSteps(kind);
 }
 
 function fail(err) {
@@ -320,6 +331,7 @@ async function onVerify() {
 }
 
 async function startSiteScan(url) {
+  showScanning("site", url);
   try {
     const { id } = await api("/api/scans", { body: { url } });
     go(`#scan=${id}`);
@@ -351,6 +363,7 @@ function onStoreSubmit(event) {
 
 async function submitStore(url, button) {
   if (button) button.disabled = true;
+  showScanning("store", "your app's listing");
   try {
     const { id } = await api("/api/store", { body: { url } });
     go(`#scan=${id}`);
@@ -385,6 +398,7 @@ function onCodeSubmit(event) {
 async function submitCode() {
   const ai = !$("ai-option").hidden && $("code-ai").checked;
   const params = new URLSearchParams({ filename: selectedCode.name, ai: String(ai), attest: "true" });
+  showScanning(/\.(apk|ipa)$/i.test(selectedCode.name) ? "app" : "code", selectedCode.name);
   try {
     const { id } = await api(`/api/code?${params}`, { raw: selectedCode });
     go(`#scan=${id}`);
@@ -403,6 +417,7 @@ function onDepsSubmit(event) {
 }
 
 async function submitDeps() {
+  showScanning("deps", selectedFile.name);
   try {
     const content = await selectedFile.text();
     const { id } = await api("/api/deps", { body: { filename: selectedFile.name, content } });

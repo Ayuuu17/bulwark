@@ -11,13 +11,34 @@ permissions:
 
 jobs:
   test:
+    name: tests (${{ matrix.database }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # SQLite is what local dev and the Docker image use; Postgres is what Vercel uses.
+        database: [sqlite, postgres]
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: bulwark
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres -d bulwark"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+
+    env:
+      PG_URL: postgresql://postgres:postgres@127.0.0.1:5432/bulwark
+
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
-          # Matches the Dockerfile, so CI runs what production runs.
+          # Matches the Dockerfile and .python-version, so CI runs what production runs.
           python-version: "3.12"
           cache: pip
 
@@ -26,6 +47,8 @@ jobs:
 
       - name: Run tests
         run: pytest -q
+        env:
+          TEST_DATABASE_URL: ${{ matrix.database == 'postgres' && env.PG_URL || '' }}
 
       - name: Check the app starts and answers its health probe
         run: |
@@ -34,6 +57,21 @@ jobs:
             curl -fsS http://127.0.0.1:8000/healthz && break
             sleep 1
           done
-          curl -fsS http://127.0.0.1:8000/healthz
+          curl -fsS http://127.0.0.1:8000/healthz | grep -q "\"database\":\"${{ matrix.database }}\""
         env:
           DATA_DIR: ${{ runner.temp }}/bulwark-data
+          DATABASE_URL: ${{ matrix.database == 'postgres' && env.PG_URL || '' }}
+
+      - name: Check serverless mode the way Vercel runs it
+        if: matrix.database == 'postgres'
+        run: |
+          uvicorn app.main:app --host 127.0.0.1 --port 8001 &
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8001/healthz && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8001/api/config | grep -q '"max_upload_mb":4'
+        env:
+          SCAN_MODE: inline
+          DATABASE_URL: ${{ env.PG_URL }}
+          SECRET_KEY: ci-only-not-a-real-secret-0123456789abcdef

@@ -72,12 +72,10 @@ docker compose up -d --build        # or: docker build -t bulwark . && docker ru
 
 These are fine for launch but will bite you later:
 
-- **SQLite** handles a few hundred users comfortably on one machine. Move to PostgreSQL before you run
-  multiple servers.
+- **SQLite** handles a few hundred users comfortably on one machine. Set `DATABASE_URL` to switch to
+  Postgres before you run multiple servers; no code changes needed.
 - **Scans run in the web process.** A long AI review ties up a worker. Move to a job queue (Redis + RQ or
   Celery) when scans get slow or frequent.
-- **Rate limits are per-process and in memory.** With several workers, each gets its own counter. Move them
-  to Redis when you run more than one.
 - **No admin view.** You can't see signups or usage without opening the database.
 - **DNS rebinding.** The SSRF guard resolves a host, then fetches it. A determined attacker could change
   DNS in between. Pin the resolved IP for the whole request to close this.

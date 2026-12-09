@@ -9,11 +9,8 @@ PASSWORD = "correct horse battery"
 
 
 @pytest.fixture
-def client(tmp_path, monkeypatch):
-    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(config, "DB_PATH", tmp_path / "test.db")
-    main.signup_limiter._hits.clear()
-    main.login_limiter._hits.clear()
+def client(fresh_db):
+    # Rate limits live in the database, so each test's fresh database starts them at zero.
     with TestClient(main.app, base_url="https://testserver") as c:
         yield c
 
@@ -222,20 +219,29 @@ def test_export_contains_everything_and_needs_login(client):
     assert data["scans"][0]["attested"] == 1 and data["scans"][0]["result"]["grade"] == "A"
 
 
-def test_retention_deletes_old_reports_but_keeps_running_ones(client):
+def test_retention_deletes_old_reports_but_never_a_scan_in_progress(client):
     signup(client)
     user = db.get_user_by_email("a@example.com")["id"]
-    old = db.create_scan(user, "site", "old.example.com")
-    db.update_scan(old, "done", result={"grade": "C", "score": 70, "summary": {}})
-    running = db.create_scan(user, "site", "running.example.com")
-    recent = db.create_scan(user, "site", "new.example.com")
-    db.update_scan(recent, "done", result={"grade": "A", "score": 99, "summary": {}})
-    long_ago = time.time() - 200 * 86400
-    db._execute("UPDATE scans SET created_at=? WHERE id IN (?, ?)", (long_ago, old, running))
 
-    assert db.purge_expired(90) == 1
-    remaining = {s["id"] for s in db.list_scans(user)}
-    assert remaining == {running, recent}
+    def scan(status, age_seconds):
+        scan_id = db.create_scan(user, "site", f"{status}-{age_seconds}.example.com")
+        if status != "queued":
+            db.update_scan(scan_id, status, result={"grade": "B", "score": 85, "summary": {}})
+        db._execute("UPDATE scans SET created_at=? WHERE id=?", (time.time() - age_seconds, scan_id))
+        return scan_id
+
+    old_report = scan("done", 200 * 86400)          # past retention: deleted
+    old_orphan = scan("running", 200 * 86400)       # stuck for months: an orphan, so deleted too
+    stuck = scan("running", 20 * 60)                 # stuck past any real scan time: marked failed
+    in_progress = scan("running", 30)                # genuinely running right now: untouched
+    recent = scan("done", 3600)
+
+    assert db.purge_expired(90) == 2
+    remaining = {s["id"]: s for s in db.list_scans(user)}
+    assert set(remaining) == {stuck, in_progress, recent}
+    assert remaining[in_progress]["status"] == "running"
+    assert remaining[stuck]["status"] == "failed" and "interrupted" in remaining[stuck]["error"]
+    assert old_report not in remaining and old_orphan not in remaining
 
 
 def test_retention_disabled_keeps_everything(client):

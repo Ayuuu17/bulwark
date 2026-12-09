@@ -1,5 +1,7 @@
 import asyncio
 import contextlib
+import hmac
+import html
 import json
 import logging
 from contextlib import asynccontextmanager
@@ -17,7 +19,7 @@ from .code.archive import ArchiveError, detect_kind
 from .code.engine import run_code_scan
 from .deps import SUPPORTED_FILES, ManifestError, run_dependency_scan
 from .engine import ScanError, run_site_scan
-from .ratelimit import SlidingWindow
+from .ratelimit import RateLimit
 from .safety import UnsafeTargetError, assert_safe_host, is_local_dev_target, normalize_url
 
 logging.basicConfig(level=logging.INFO)
@@ -36,9 +38,12 @@ SECURITY_HEADERS = {
 }
 UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
-login_limiter = SlidingWindow(limit=20, seconds=900)
-signup_limiter = SlidingWindow(limit=5, seconds=3600)
-reset_limiter = SlidingWindow(limit=5, seconds=3600)
+login_limiter = RateLimit("login", limit=20, seconds=900)
+signup_limiter = RateLimit("signup", limit=5, seconds=3600)
+reset_limiter = RateLimit("reset", limit=5, seconds=3600)
+
+# Settings this host can't run without. Computed once: env vars don't change while a process lives.
+SETUP_BLOCKERS = config.setup_blockers()
 
 
 async def retention_loop() -> None:
@@ -57,12 +62,20 @@ async def retention_loop() -> None:
 async def lifespan(app: FastAPI):
     for problem in config.startup_problems():
         log.warning("CONFIG: %s", problem)
-    db.init()
-    cleaner = asyncio.create_task(retention_loop())
+    cleaner = None
+    if SETUP_BLOCKERS:
+        log.error("Not serving the app until these are set: %s", ", ".join(SETUP_BLOCKERS))
+    else:
+        await asyncio.to_thread(db.init)
+        # Serverless processes are frozen between requests, so a sleeping loop would never wake.
+        # There, cleanup runs on every cold start (db.init) and from Vercel's daily cron job.
+        if not config.SERVERLESS:
+            cleaner = asyncio.create_task(retention_loop())
     yield
-    cleaner.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        await cleaner
+    if cleaner:
+        cleaner.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await cleaner
 
 
 app = FastAPI(title=config.APP_NAME, lifespan=lifespan, docs_url=None, redoc_url=None)
@@ -78,9 +91,37 @@ def is_same_origin(request: Request) -> bool:
     return origin is None or urlsplit(origin).netloc == request.headers.get("host")
 
 
+def setup_page() -> Response:
+    """Shown instead of the app on a serverless host that's missing required settings."""
+    items = "".join(f"<li><code>{html.escape(name)}</code></li>" for name in SETUP_BLOCKERS)
+    app_name = html.escape(config.APP_NAME)
+    page = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Setup needed — {app_name}</title><link rel="stylesheet" href="/static/styles.css"></head>
+<body><main class="wrap"><article class="legal">
+<h1>{app_name} needs two settings to run here</h1>
+<p>This host has a read-only filesystem, so {app_name} keeps its data in Postgres instead of a local file.
+These environment variables are missing:</p>
+<ul>{items}</ul>
+<h2>Fix it on Vercel</h2>
+<ul>
+<li><strong>DATABASE_URL</strong>: in your project, open <strong>Storage</strong> and connect a <strong>Neon</strong>
+Postgres database. Vercel adds <code>DATABASE_URL</code> for you.</li>
+<li><strong>SECRET_KEY</strong>: in <strong>Settings → Environment Variables</strong>, add a long random value.
+Generate one with <code>python3 -c "import secrets; print(secrets.token_hex(32))"</code>.</li>
+</ul>
+<p>Then redeploy. Environment variable changes only apply to new deployments.</p>
+</article></main></body></html>"""
+    return HTMLResponse(page, status_code=503)
+
+
 @app.middleware("http")
 async def security_middleware(request: Request, call_next):
-    if request.method in UNSAFE_METHODS and request.url.path.startswith("/api/") and not is_same_origin(request):
+    path = request.url.path
+    if SETUP_BLOCKERS and not path.startswith("/static/"):
+        response = (JSONResponse({"status": "setup needed", "missing": SETUP_BLOCKERS}, status_code=503)
+                    if path.startswith("/api/") or path == "/healthz" else setup_page())
+    elif request.method in UNSAFE_METHODS and path.startswith("/api/") and not is_same_origin(request):
         response = JSONResponse({"detail": "Cross-site request blocked."}, status_code=403)
     else:
         response = await call_next(request)
@@ -96,6 +137,13 @@ _background_tasks: set[asyncio.Task] = set()
 
 
 def client_ip(request: Request) -> str:
+    # Behind Vercel every request arrives from Vercel's own proxy, so request.client would put all
+    # visitors in one rate-limit bucket. Vercel overwrites x-real-ip with the true client address,
+    # so it's safe to trust there; anywhere else a visitor could forge it, so it's ignored.
+    if config.ON_VERCEL:
+        forwarded = request.headers.get("x-real-ip") or request.headers.get("x-forwarded-for", "")
+        if forwarded.split(",")[0].strip():
+            return forwarded.split(",")[0].strip()
     return request.client.host if request.client else "unknown"
 
 
@@ -112,7 +160,13 @@ def host_of(raw_url: str) -> tuple[str, str]:
     return target, urlsplit(target).hostname
 
 
-def run_in_background(scan_id: str, coro) -> None:
+async def run_scan(scan_id: str, coro) -> None:
+    """Start a scan. On a normal server it runs in the background and the client polls for it.
+
+    On a serverless host the process is frozen as soon as the response goes out, so a background
+    task would never finish: there the scan runs to completion before the request returns, and the
+    client's first poll finds it already done.
+    """
     async def runner():
         db.update_scan(scan_id, "running")
         try:
@@ -123,6 +177,9 @@ def run_in_background(scan_id: str, coro) -> None:
             log.exception("scan %s crashed", scan_id)
             db.update_scan(scan_id, "failed", error="Unexpected error while scanning.")
 
+    if config.SERVERLESS:
+        await runner()
+        return
     task = asyncio.create_task(runner())
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
@@ -186,8 +243,22 @@ async def health():
     try:
         await asyncio.to_thread(db.get_user, 0)
     except Exception:
+        log.exception("health check: database unreachable")
         raise HTTPException(503, "database unavailable")
-    return {"status": "ok", "app": config.APP_NAME}
+    return {"status": "ok", "app": config.APP_NAME, "database": db.backend()}
+
+
+@app.get("/api/cron/retention")
+async def cron_retention(request: Request):
+    """Daily cleanup, triggered by Vercel Cron (see vercel.json). Vercel sends CRON_SECRET as a
+    bearer token; without a match this does nothing, so strangers can't trigger it."""
+    expected = f"Bearer {config.CRON_SECRET}"
+    supplied = request.headers.get("authorization", "")
+    if not config.CRON_SECRET or not hmac.compare_digest(supplied.encode(), expected.encode()):
+        raise HTTPException(401, "Unauthorized.")
+    removed = await asyncio.to_thread(db.purge_expired, config.RETENTION_DAYS)
+    log.info("retention (cron): deleted %d expired report(s)", removed)
+    return {"ok": True, "deleted_reports": removed}
 
 
 # --- accounts ---
@@ -343,7 +414,7 @@ async def start_site_scan(body: UrlIn, user: dict = Depends(auth.current_user)):
         raise HTTPException(403, f"Verify that you own {host} before scanning it.")
     enforce_scan_quota(user["id"])
     scan_id = db.create_scan(user["id"], "site", target)
-    run_in_background(scan_id, run_site_scan(target))
+    await run_scan(scan_id, run_site_scan(target))
     return {"id": scan_id}
 
 
@@ -351,7 +422,7 @@ async def start_site_scan(body: UrlIn, user: dict = Depends(auth.current_user)):
 async def start_dependency_scan(body: ManifestIn, user: dict = Depends(auth.current_user)):
     enforce_scan_quota(user["id"])
     scan_id = db.create_scan(user["id"], "deps", body.filename)
-    run_in_background(scan_id, run_dependency_scan(body.filename, body.content))
+    await run_scan(scan_id, run_dependency_scan(body.filename, body.content))
     return {"id": scan_id}
 
 
@@ -366,7 +437,7 @@ async def start_store_scan(body: UrlIn, user: dict = Depends(auth.current_user))
     enforce_scan_quota(user["id"])
     label = f"{identifier} ({'iOS' if platform == 'ios' else 'Android'})"
     scan_id = db.create_scan(user["id"], "store", label)
-    run_in_background(scan_id, run_store_scan(body.url))
+    await run_scan(scan_id, run_store_scan(body.url))
     return {"id": scan_id}
 
 
@@ -394,7 +465,7 @@ async def start_code_scan(request: Request, filename: str, ai: bool = False, att
     if not data:
         raise HTTPException(400, "The file is empty.")
     scan_id = db.create_scan(user["id"], "code" if kind == "source" else "app", filename, attested=True)
-    run_in_background(scan_id, run_code_scan(filename, bytes(data), ai))
+    await run_scan(scan_id, run_code_scan(filename, bytes(data), ai))
     return {"id": scan_id}
 
 
